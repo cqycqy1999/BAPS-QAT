@@ -1,0 +1,13 @@
+name: multi_block
+kwargs:
+  window_size: 4
+  stride: 2
+  recon_loss: mse
+  recon_target: hidden
+  lr_step: 1.0e-4
+  lr_weight: 1.0e-5
+  epochs_per_window: 1
+  grad_accum: 1
+  spike_detector_cfg:
+    k_sigma: 3.0
+

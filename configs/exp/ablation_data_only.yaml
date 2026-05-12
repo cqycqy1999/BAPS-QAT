@@ -1,0 +1,6 @@
+defaults:
+  - override /selector: baps
+  - override /trainer: block_ap
+
+exp_name: ablation_data_only
+

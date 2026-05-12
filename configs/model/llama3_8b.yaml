@@ -1,0 +1,5 @@
+name: llama
+kwargs:
+  name_or_path: meta-llama/Meta-Llama-3-8B
+  dtype: float16
+

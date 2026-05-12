@@ -1,0 +1,11 @@
+name: preselect_fp
+kwargs:
+  fp_bit: 16
+  top_pct: 0.10
+  bottom_pct: 0.10
+  scorer_cfg:
+    name: fasttext
+    kwargs:
+      epochs: 3
+      word_ngrams: 2
+

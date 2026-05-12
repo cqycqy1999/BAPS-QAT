@@ -1,0 +1,6 @@
+defaults:
+  - override /selector: random
+  - override /trainer: multi_block
+
+exp_name: ablation_multiblock_only
+

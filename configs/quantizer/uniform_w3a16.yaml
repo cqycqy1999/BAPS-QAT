@@ -1,0 +1,8 @@
+name: uniform
+bits_to_evaluate: [16, 4, 3, 2]
+kwargs:
+  bits: 3
+  activation_bits: 16
+  group_size: 128
+  symmetric: true
+

@@ -1,0 +1,4 @@
+name: random
+kwargs:
+  seed: 42
+

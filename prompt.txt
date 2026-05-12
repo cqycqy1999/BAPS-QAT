@@ -1,0 +1,402 @@
+# Project: BAPS-QAT — Bit-Aware Predictive Selection for Multi-Block QAT
+
+## 1. Background & Research Goal
+
+We are building a research prototype that combines two ideas:
+
+- **EfficientQAT** (block-wise reconstruction + lightweight E2E step-size tuning, ref: https://github.com/OpenGVLab/EfficientQAT) and **BRECQ** (block-wise PTQ with Fisher-weighted reconstruction, ref: https://github.com/yhhhli/BRECQ).
+- **PreSelect** (data selection via *predictive strength* of normalized loss across model scales, using a fastText scorer, ref: https://github.com/hkust-nlp/PreSelect).
+
+**Our novel contribution**: replace PreSelect's "different-size models" signal with **different-bit-width quantized models** of the same FP backbone, defining a new quantity **Bit-Aware Predictive Strength (BAPS)**. We then use BAPS-selected data to train a **multi-block joint QAT trainer** that sits between EfficientQAT's per-block reconstruction and full E2E QAT, aiming to:
+1. Show existing data selection (PreSelect-style on FP loss) is sub-optimal under QAT because quantization noise compresses/distorts the loss signal.
+2. Reduce block-wise loss spikes by combining (a) data whose signal-to-noise ratio survives quantization and (b) multi-block joint gradient flow.
+
+## 2. Hard Engineering Requirements
+
+- Python ≥ 3.10, PyTorch ≥ 2.3, HuggingFace `transformers`, `datasets`, `accelerate`.
+- **Every replaceable component** (quantizer, scorer, trainer, loss, selector, model adapter) must:
+  - Inherit from an abstract base class in `baps_qat/core/base.py`.
+  - Be registered via a global `Registry` decorator in `baps_qat/core/registry.py`.
+  - Be instantiated from a YAML config field `{component}.name` + `{component}.kwargs`.
+- All long-running steps must support **resume from checkpoint** and **deterministic seeding**.
+- All experiment outputs (configs, logs, metrics, ckpts) go to `outputs/{exp_name}/{timestamp}/`.
+- Use `hydra-core` for config composition, `wandb` (optional) + `rich` for logging.
+- Provide `pytest` unit tests for every module under `tests/`.
+
+## 3. Directory Layout (generate exactly this)
+
+```
+baps-qat/
+├── README.md
+├── pyproject.toml                    # PEP 621, with optional extras [dev, eval, viz]
+├── requirements.txt
+├── configs/
+│   ├── default.yaml                  # Top-level Hydra config
+│   ├── model/
+│   │   ├── llama3_8b.yaml
+│   │   └── qwen2_7b.yaml
+│   ├── quantizer/
+│   │   ├── uniform_w2a16.yaml
+│   │   ├── uniform_w3a16.yaml
+│   │   ├── uniform_w4a16.yaml
+│   │   └── gptq_w4a16.yaml
+│   ├── selector/
+│   │   ├── random.yaml
+│   │   ├── preselect_fp.yaml         # PreSelect baseline using FP loss only
+│   │   ├── baps.yaml                 # Our method
+│   │   └── kd_loss.yaml              # FP-vs-INT KD-loss baseline
+│   ├── trainer/
+│   │   ├── block_ap.yaml             # EfficientQAT block-wise
+│   │   ├── multi_block.yaml          # Our multi-block joint
+│   │   └── e2e_qp.yaml               # E2E step-size tuning
+│   └── exp/
+│       ├── ablation_data_only.yaml
+│       ├── ablation_multiblock_only.yaml
+│       └── full_method.yaml
+├── baps_qat/
+│   ├── __init__.py
+│   ├── core/
+│   │   ├── __init__.py
+│   │   ├── base.py                   # All ABCs
+│   │   ├── registry.py               # Registry class + decorators
+│   │   ├── config.py                 # Config dataclasses + validation
+│   │   └── types.py                  # TypedDict / dataclass for I/O contracts
+│   ├── data/
+│   │   ├── __init__.py
+│   │   ├── loader.py                 # JsonlReader, ParquetReader (datatrove-style)
+│   │   ├── tokenize.py               # Streaming tokenization
+│   │   ├── pack.py                   # Sequence packing to fixed length
+│   │   └── corpus.py                 # Corpus abstraction (iter / index / filter)
+│   ├── models/
+│   │   ├── __init__.py
+│   │   ├── adapter.py                # ModelAdapter ABC: FP teacher / Quantized student
+│   │   ├── llama_adapter.py
+│   │   ├── qwen_adapter.py
+│   │   └── block_extractor.py        # Extract / replace decoder blocks
+│   ├── quantization/
+│   │   ├── __init__.py
+│   │   ├── quantizer_base.py         # Quantizer ABC
+│   │   ├── uniform.py                # Uniform quantizer (EfficientQAT-style learnable step)
+│   │   ├── gptq.py                   # GPTQ-style PTQ initialization
+│   │   ├── ste.py                    # Straight-through estimator ops
+│   │   └── qmodel_builder.py         # Wrap an HF model with quantizers @ given bits
+│   ├── selection/
+│   │   ├── __init__.py
+│   │   ├── selector_base.py          # DataSelector ABC: .score(corpus) -> scores
+│   │   ├── random_selector.py
+│   │   ├── preselect_fp.py           # Replicate PreSelect using only FP model
+│   │   ├── baps_selector.py          # ★ Our Bit-Aware Predictive Strength
+│   │   ├── kd_loss_selector.py       # Baseline: KL(FP || INT) per-doc
+│   │   ├── loss_collector.py         # Run multi-bit models, dump per-doc normalized loss
+│   │   ├── scorer/
+│   │   │   ├── __init__.py
+│   │   │   ├── fasttext_scorer.py    # Train + apply fastText (PreSelect-compatible)
+│   │   │   └── filter_pipeline.py    # datatrove pipeline wrapper
+│   │   └── metrics.py                # Correlation, ranking stability, signal/noise
+│   ├── training/
+│   │   ├── __init__.py
+│   │   ├── trainer_base.py           # Trainer ABC
+│   │   ├── block_ap_trainer.py       # EfficientQAT Block-AP
+│   │   ├── multi_block_trainer.py    # ★ Our k-block joint reconstruction
+│   │   ├── e2e_qp_trainer.py         # EfficientQAT E2E-QP
+│   │   ├── losses.py                 # MSE-recon, KD, hybrid; Fisher weighting (BRECQ)
+│   │   ├── schedulers.py
+│   │   └── ckpt.py                   # Save / load partial states
+│   ├── evaluation/
+│   │   ├── __init__.py
+│   │   ├── ppl.py                    # WikiText2 / C4 PPL
+│   │   ├── harness.py                # lm-evaluation-harness wrapper
+│   │   ├── loss_spike.py             # Detect & quantify per-block loss jumps
+│   │   └── analysis.py               # Loss-distribution analysis across bits
+│   ├── utils/
+│   │   ├── __init__.py
+│   │   ├── logging.py
+│   │   ├── distributed.py
+│   │   ├── seed.py
+│   │   └── io.py
+│   └── cli/
+│       ├── __init__.py
+│       ├── run_collect_losses.py     # Step 1: dump per-bit losses on seed corpus
+│       ├── run_train_scorer.py       # Step 2: train fastText on BAPS labels
+│       ├── run_filter_corpus.py      # Step 3: filter large corpus with scorer
+│       ├── run_qat.py                # Step 4: QAT with selected data
+│       └── run_eval.py               # Step 5: evaluation
+├── scripts/
+│   ├── reproduce_main_table.sh
+│   ├── reproduce_ablation.sh
+│   └── reproduce_loss_spike_fig.sh
+├── tests/
+│   ├── test_registry.py
+│   ├── test_quantizer.py
+│   ├── test_selector.py
+│   ├── test_trainer.py
+│   └── test_end_to_end_tiny.py       # Run on tiny model + tiny corpus to verify pipeline
+└── notebooks/
+    ├── 01_explore_bit_loss_compression.ipynb
+    ├── 02_baps_vs_preselect_ranking.ipynb
+    └── 03_loss_spike_visualization.ipynb
+```
+
+## 4. Core Abstractions (must be implemented exactly)
+
+### 4.1 `baps_qat/core/registry.py`
+
+```python
+from typing import Callable, Dict, Type, TypeVar
+T = TypeVar("T")
+
+class Registry:
+    def __init__(self, name: str): ...
+    def register(self, key: str) -> Callable[[Type[T]], Type[T]]: ...
+    def build(self, cfg: dict): ...   # cfg = {"name": str, "kwargs": dict}
+    def list_keys(self) -> list[str]: ...
+
+QUANTIZER_REGISTRY = Registry("quantizer")
+SELECTOR_REGISTRY  = Registry("selector")
+TRAINER_REGISTRY   = Registry("trainer")
+MODEL_REGISTRY     = Registry("model_adapter")
+LOSS_REGISTRY      = Registry("loss")
+SCORER_REGISTRY    = Registry("scorer")
+```
+
+### 4.2 `baps_qat/core/base.py`
+
+```python
+from abc import ABC, abstractmethod
+import torch, torch.nn as nn
+from typing import Iterable, Iterator
+
+class ModelAdapter(ABC):
+    """Wraps any HF causal LM to expose a uniform block-level interface."""
+    @abstractmethod
+    def load(self, name_or_path: str, dtype, device) -> nn.Module: ...
+    @abstractmethod
+    def get_blocks(self, model) -> list[nn.Module]: ...
+    @abstractmethod
+    def replace_block(self, model, idx: int, new_block: nn.Module) -> None: ...
+    @abstractmethod
+    def get_embed_and_head(self, model) -> tuple[nn.Module, nn.Module]: ...
+    @abstractmethod
+    def forward_block(self, block, hidden_states, **kwargs) -> torch.Tensor: ...
+
+class Quantizer(ABC):
+    """A single weight/activation quantizer attached to a Linear/Conv."""
+    @abstractmethod
+    def __init__(self, bits: int, group_size: int, symmetric: bool, **kw): ...
+    @abstractmethod
+    def init_from_weight(self, w: torch.Tensor) -> None: ...
+    @abstractmethod
+    def quantize(self, x: torch.Tensor) -> torch.Tensor: ...
+    @property
+    @abstractmethod
+    def learnable_params(self) -> list[torch.nn.Parameter]: ...
+
+class DataSelector(ABC):
+    """Assigns a scalar score per document; higher = more useful for QAT."""
+    @abstractmethod
+    def fit(self, seed_corpus, fp_model, quantized_models: dict[int, nn.Module]) -> None: ...
+    @abstractmethod
+    def score(self, docs: Iterable[str]) -> Iterator[float]: ...
+    @abstractmethod
+    def save(self, path: str) -> None: ...
+    @abstractmethod
+    def load(self, path: str) -> None: ...
+
+class QATTrainer(ABC):
+    @abstractmethod
+    def setup(self, fp_model, q_model, data_iter) -> None: ...
+    @abstractmethod
+    def train_block_group(self, block_indices: list[int]) -> dict: ...
+    @abstractmethod
+    def run(self) -> dict: ...     # full training loop, returns metrics
+```
+
+### 4.3 Type contracts in `baps_qat/core/types.py`
+
+```python
+from dataclasses import dataclass
+@dataclass
+class DocLossRecord:
+    doc_id: str
+    text: str
+    losses: dict[int, float]   # bit_width -> normalized loss
+    n_tokens: int
+
+@dataclass
+class BlockTrainResult:
+    block_indices: list[int]
+    final_loss: float
+    loss_curve: list[float]
+    spike_count: int           # number of >k-sigma jumps
+    wall_time_sec: float
+```
+
+## 5. Key Algorithm: BAPS Selector
+
+Implement `baps_qat/selection/baps_selector.py` following this pseudocode:
+
+```python
+@SELECTOR_REGISTRY.register("baps")
+class BAPSSelector(DataSelector):
+    """
+    Bit-Aware Predictive Strength selector.
+
+    Definition:
+        BAPS(x) = Corr_{b in BITS}( normalized_loss_b(x), capability(b) )
+    where capability(b) is a precomputed scalar per bit-width
+    (e.g., averaged downstream score, or simply -b as a monotonic proxy).
+
+    Pipeline:
+      1) loss_collector dumps DocLossRecord for each doc across BITS.
+      2) Compute BAPS score per doc.
+      3) Label top-p% as positive, bottom-p% as negative.
+      4) Train fastText scorer on (text -> {0,1}) for scalable filtering.
+    """
+    def __init__(
+        self,
+        bits: list[int],                # e.g., [16, 4, 3, 2]
+        capability_proxy: str = "neg_bits",   # or "downstream_acc"
+        capability_values: dict[int, float] | None = None,
+        correlation: str = "pearson",   # pearson | spearman
+        top_pct: float = 0.10,
+        bottom_pct: float = 0.10,
+        scorer_cfg: dict | None = None, # nested fasttext config
+        min_tokens: int = 64,
+    ): ...
+
+    def fit(self, seed_corpus, fp_model, quantized_models): ...
+    def score(self, docs): ...    # delegates to self.scorer
+```
+
+## 6. Key Algorithm: Multi-Block Joint Trainer
+
+Implement `baps_qat/training/multi_block_trainer.py`:
+
+```python
+@TRAINER_REGISTRY.register("multi_block")
+class MultiBlockTrainer(QATTrainer):
+    """
+    Trains k consecutive transformer blocks jointly with reconstruction loss
+    against the FP teacher's hidden states at the END of the group.
+
+    Differences from EfficientQAT Block-AP:
+      - Window of size k (sliding or non-overlapping).
+      - Gradient flows across multiple quantized blocks before the recon loss.
+      - Optional Fisher weighting (BRECQ) inside the recon loss.
+
+    Differences from E2E-QP:
+      - Still local (only k blocks at a time), keeping memory bounded.
+      - All quantizer params + (optionally) block weights are trainable.
+    """
+    def __init__(
+        self,
+        window_size: int = 4,
+        stride: int = 2,                # overlap between windows
+        recon_loss: str = "mse",        # or "fisher_mse", "kd"
+        recon_target: str = "hidden",   # "hidden" or "logits_at_end"
+        lr_step: float = 1e-4,
+        lr_weight: float = 1e-5,
+        epochs_per_window: int = 1,
+        grad_accum: int = 1,
+        spike_detector_cfg: dict | None = None,
+    ): ...
+
+    def train_block_group(self, block_indices): ...
+```
+
+## 7. CLI Entry Points (must exist and be Hydra-driven)
+
+Each script reads a composed Hydra config and dispatches via registries.
+
+```bash
+# Step 1 — collect per-doc losses across bit-widths on the seed corpus
+python -m baps_qat.cli.run_collect_losses \
+    model=llama3_8b \
+    quantizer.bits_to_evaluate=[16,4,3,2] \
+    data.seed_corpus_path=... \
+    output.dump_path=outputs/losses.parquet
+
+# Step 2 — train BAPS fastText scorer
+python -m baps_qat.cli.run_train_scorer \
+    selector=baps \
+    selector.kwargs.scorer_cfg.epochs=3 \
+    input.loss_records=outputs/losses.parquet \
+    output.scorer_path=outputs/baps.bin
+
+# Step 3 — filter a large corpus
+python -m baps_qat.cli.run_filter_corpus \
+    selector.kwargs.scorer_path=outputs/baps.bin \
+    data.input_path=... \
+    data.output_path=outputs/filtered/
+
+# Step 4 — multi-block QAT on filtered data
+python -m baps_qat.cli.run_qat \
+    exp=full_method \
+    trainer=multi_block \
+    quantizer=uniform_w2a16 \
+    data.train_path=outputs/filtered/
+
+# Step 5 — eval
+python -m baps_qat.cli.run_eval \
+    eval.tasks=[wikitext,c4,arc_easy,piqa,hellaswag]
+```
+
+## 8. Experimental Matrix the Code Must Support
+
+The trainer × selector cross-product below must be runnable by **only changing YAML** (no code changes):
+
+| Trainer \ Selector       | random | preselect_fp | kd_loss | **baps (ours)** |
+|--------------------------|:------:|:------------:|:-------:|:---------------:|
+| block_ap (EfficientQAT)  |   ✓    |      ✓       |    ✓    |        ✓        |
+| multi_block (ours)       |   ✓    |      ✓       |    ✓    |        ✓        |
+| e2e_qp                   |   ✓    |      ✓       |    ✓    |        ✓        |
+
+Plus bit-width sweep: `{w2a16, w3a16, w4a16}` × 3 model families.
+
+## 9. Diagnostic Tooling (for the paper's figures)
+
+In `baps_qat/evaluation/analysis.py`, implement these public functions:
+
+```python
+def loss_distribution_across_bits(records, output_path) -> dict
+    # Returns histograms, variance, IQR, KL(FP_loss || INTb_loss) per bit.
+
+def ranking_stability(records, top_k=1000) -> dict
+    # Spearman / Kendall-tau between FP-loss ranking and each INT-b ranking.
+    # Plus Jaccard@k for top-k overlap.
+
+def spike_attribution(loss_curves, data_ids, bit, block_idx) -> dict
+    # For each detected spike, return (a) the doc batch at the spike,
+    # (b) that batch's BAPS score, (c) per-bit loss vector.
+    # This is the empirical evidence connecting "data" to "spike".
+```
+
+## 10. Coding Conventions
+
+- All public functions must have type hints + Google-style docstrings.
+- No bare `except`. Log with `loguru` or stdlib `logging`.
+- Heavy ops (loss collection, filtering) must support **multi-GPU via `accelerate`** and **sharded dataset iteration**.
+- Memory: never materialize the full corpus in RAM; always stream via `datatrove`-style iterators.
+- Determinism: seed `torch`, `numpy`, `random`, set `CUBLAS_WORKSPACE_CONFIG`.
+- Provide a `Makefile` with targets: `setup`, `lint`, `test`, `tiny-e2e`.
+
+## 11. Concrete Order of Implementation
+
+Build in this order; each step must end with a passing pytest:
+
+1. `core/registry.py` + `core/base.py` + `core/types.py` → unit-test the registry round-trip.
+2. `models/llama_adapter.py` + `models/block_extractor.py` → test extraction & swap on TinyLlama.
+3. `quantization/uniform.py` + `quantization/qmodel_builder.py` → test that a built INT4 model can do forward with sane PPL.
+4. `selection/loss_collector.py` → test on 100 docs × {16,4,2} bits.
+5. `selection/baps_selector.py` + `selection/scorer/fasttext_scorer.py` → end-to-end on a toy seed corpus.
+6. `training/block_ap_trainer.py` (reference / baseline reproduction).
+7. `training/multi_block_trainer.py` (★ our contribution).
+8. `evaluation/*` → all three diagnostic functions.
+9. `cli/*` → ensure each step is reproducible from YAML alone.
+10. `tests/test_end_to_end_tiny.py` → full pipeline on TinyLlama-1.1B + 1k docs runs in <10 min on a single A100.
+
+## 12. Deliverables
+
+Generate **all files above** with working implementations. Stubs are allowed ONLY where the upstream dependency (e.g., `lm-evaluation-harness`) is invoked as a subprocess; in that case, the stub must contain a clear `TODO` and the exact subprocess command. Do not invent APIs that don't exist in `transformers`/`torch`; verify against the latest stable versions.
+
+Start by generating `pyproject.toml`, `core/registry.py`, `core/base.py`, then proceed module by module in the order above.

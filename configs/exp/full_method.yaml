@@ -1,0 +1,6 @@
+defaults:
+  - override /selector: baps
+  - override /trainer: multi_block
+
+exp_name: full_method
+

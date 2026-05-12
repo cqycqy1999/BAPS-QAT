@@ -1,0 +1,14 @@
+name: baps
+kwargs:
+  bits: [16, 4, 3, 2]
+  capability_proxy: neg_bits
+  correlation: pearson
+  top_pct: 0.10
+  bottom_pct: 0.10
+  min_tokens: 64
+  scorer_cfg:
+    name: fasttext
+    kwargs:
+      epochs: 3
+      word_ngrams: 2
+

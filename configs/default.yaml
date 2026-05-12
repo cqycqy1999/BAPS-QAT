@@ -1,0 +1,40 @@
+defaults:
+  - model: llama3_8b
+  - quantizer: uniform_w4a16
+  - selector: baps
+  - trainer: multi_block
+  - _self_
+
+exp_name: debug
+seed: 42
+device: cpu
+output_dir: outputs/debug
+
+data:
+  format: jsonl
+  seed_corpus_path: data/seed.jsonl
+  input_path: data/corpus.jsonl
+  output_path: outputs/filtered
+  threshold: 0.5
+  max_length: 2048
+
+input:
+  loss_records: outputs/losses.jsonl
+
+output:
+  dump_path: outputs/losses.jsonl
+  scorer_path: outputs/baps_scorer
+  eval_path: outputs/eval/results.json
+
+training:
+  hidden_size: null
+  batch_size: 1
+  seq_len: 16
+  num_synthetic_batches: 4
+
+eval:
+  tasks: [wikitext]
+  dry_run: true
+  harness_model: hf
+  model_args: ""
+  batch_size: auto

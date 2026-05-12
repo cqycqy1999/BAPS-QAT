@@ -1,0 +1,8 @@
+name: block_ap
+kwargs:
+  recon_loss: mse
+  lr_step: 1.0e-4
+  lr_weight: 1.0e-5
+  epochs_per_window: 1
+  grad_accum: 1
+

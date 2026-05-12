@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baps-qat"
+version = "0.1.0"
+description = "Bit-Aware Predictive Selection for Multi-Block QAT research prototype."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "BAPS-QAT contributors" }]
+dependencies = [
+  "torch>=2.3",
+  "transformers>=4.41",
+  "datasets>=2.19",
+  "accelerate>=0.30",
+  "hydra-core>=1.3",
+  "omegaconf>=2.3",
+  "rich>=13.7",
+  "numpy>=1.24",
+  "pandas>=2.0",
+  "pyarrow>=15.0",
+  "loguru>=0.7",
+  "tqdm>=4.66",
+  "safetensors>=0.4",
+  "wandb>=0.16",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.4",
+  "mypy>=1.10",
+]
+eval = [
+  "lm-eval>=0.4.3",
+]
+viz = [
+  "matplotlib>=3.8",
+  "seaborn>=0.13",
+  "jupyter>=1.0",
+]
+
+[project.scripts]
+baps-collect-losses = "baps_qat.cli.run_collect_losses:main"
+baps-train-scorer = "baps_qat.cli.run_train_scorer:main"
+baps-filter-corpus = "baps_qat.cli.run_filter_corpus:main"
+baps-qat = "baps_qat.cli.run_qat:main"
+baps-eval = "baps_qat.cli.run_eval:main"
+
+[tool.setuptools.packages.find]
+include = ["baps_qat*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008"]
+
