@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+import math
+import time
 
 import torch
 import torch.nn as nn
@@ -9,6 +11,7 @@ import baps_qat.selection  # noqa: F401
 import baps_qat.training  # noqa: F401
 from baps_qat.core.registry import SELECTOR_REGISTRY, TRAINER_REGISTRY
 from baps_qat.evaluation.analysis import ranking_stability
+from baps_qat.evaluation.ppl import compute_perplexity
 from baps_qat.quantization.qmodel_builder import build_quantized_model
 from baps_qat.selection.loss_collector import collect_doc_losses
 
@@ -52,6 +55,8 @@ class TinyLM(nn.Module):
 
 def test_tiny_pipeline() -> None:
     torch.manual_seed(0)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     tokenizer = TinyTokenizer()
     teacher = TinyLM()
     q4 = build_quantized_model(
@@ -80,11 +85,41 @@ def test_tiny_pipeline() -> None:
     scores = list(selector.score(docs))
     assert len(scores) == len(docs)
 
-    trainer = TRAINER_REGISTRY.build(
-        {"name": "multi_block", "kwargs": {"window_size": 2, "stride": 1, "epochs_per_window": 1}}
-    )
-    data = [{"hidden_states": torch.randn(1, 4, teacher.config.hidden_size)} for _ in range(2)]
-    trainer.setup(teacher, q4, data)
-    metrics = trainer.run()
-    assert metrics["num_windows"] == 1
+    fp_ppl = compute_perplexity(teacher, tokenizer, docs)["ppl"]
+    q4_ppl = compute_perplexity(q4, tokenizer, docs)["ppl"]
+    assert q4_ppl < fp_ppl * 3.0
 
+    train_student = build_quantized_model(
+        teacher,
+        {"name": "uniform", "kwargs": {"bits": 2, "group_size": -1, "symmetric": True}},
+    )
+    with torch.no_grad():
+        for param in train_student.blocks.parameters():
+            param.add_(0.05 * torch.randn_like(param))
+    trainer = TRAINER_REGISTRY.build(
+        {
+            "name": "multi_block",
+            "kwargs": {
+                "window_size": 2,
+                "stride": 1,
+                "epochs_per_window": 15,
+                "lr_step": 1e-2,
+                "lr_weight": 5e-2,
+            },
+        }
+    )
+    data = [{"hidden_states": torch.randn(2, 6, teacher.config.hidden_size)} for _ in range(8)]
+    start = time.perf_counter()
+    trainer.setup(teacher, train_student, data)
+    metrics = trainer.run()
+    wall_clock = time.perf_counter() - start
+    loss_curve = [loss for window in metrics["windows"] for loss in window["loss_curve"]]
+    nan_or_inf_count = sum(not math.isfinite(loss) for loss in loss_curve)
+
+    assert metrics["num_windows"] == 1
+    assert wall_clock < 15 * 60
+    if torch.cuda.is_available():
+        peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+        assert peak_gb < 40
+    assert loss_curve[-1] < loss_curve[0] * 0.8
+    assert nan_or_inf_count == 0

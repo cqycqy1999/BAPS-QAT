@@ -92,6 +92,67 @@ def build_quantized_model(
     return q_model
 
 
+def build_quantized_block(
+    block: nn.Module,
+    bits: int = 4,
+    quantizer_name: str = "uniform",
+    group_size: int = -1,
+    symmetric: bool = True,
+    activation_bits: int = 16,
+    inplace: bool = False,
+    **kwargs: Any,
+) -> nn.Module:
+    """Return a quantized copy of one decoder block.
+
+    Args:
+        block: Full-precision block to wrap.
+        bits: Weight bit width.
+        quantizer_name: Registry key for the weight quantizer.
+        group_size: Quantization group size.
+        symmetric: Whether to use symmetric quantization.
+        activation_bits: Optional activation bit width.
+        inplace: Modify ``block`` when true.
+        **kwargs: Extra quantizer kwargs.
+    """
+    cfg = {
+        "name": quantizer_name,
+        "kwargs": {
+            "bits": bits,
+            "group_size": group_size,
+            "symmetric": symmetric,
+            "activation_bits": activation_bits,
+            **kwargs,
+        },
+    }
+    if isinstance(block, nn.Linear):
+        source = block if inplace else copy.deepcopy(block)
+        weight_quantizer = QUANTIZER_REGISTRY.build(
+            {
+                "name": quantizer_name,
+                "kwargs": {
+                    "bits": bits,
+                    "group_size": group_size,
+                    "symmetric": symmetric,
+                    **kwargs,
+                },
+            }
+        )
+        activation_quantizer = None
+        if int(activation_bits) < 16:
+            activation_quantizer = QUANTIZER_REGISTRY.build(
+                {"name": "uniform", "kwargs": {"bits": int(activation_bits), "group_size": -1}}
+            )
+        return QuantizedLinear.from_linear(
+            source,
+            weight_quantizer=weight_quantizer,
+            activation_quantizer=activation_quantizer,
+        )
+
+    q_block = block if inplace else copy.deepcopy(block)
+    _replace_linears(q_block, cfg, skip_lm_head=False)
+    return q_block
+
+
 def collect_quantizer_params(model: nn.Module) -> list[nn.Parameter]:
     """Collect learnable quantizer parameters from a wrapped model."""
     params: list[nn.Parameter] = []

@@ -65,7 +65,9 @@ class Registry:
         if name not in self._items:
             available = ", ".join(self.list_keys()) or "<empty>"
             raise KeyError(f"Unknown {self.name} component {name!r}; available: {available}")
-        kwargs = data.get("kwargs") or {}
+        kwargs = data.get("kwargs", {})
+        if kwargs is None:
+            kwargs = {}
         if not isinstance(kwargs, Mapping):
             raise TypeError(f"{self.name}.{name}.kwargs must be a mapping, got {type(kwargs)!r}")
         return self._items[name](**dict(kwargs))
@@ -104,4 +106,3 @@ TRAINER_REGISTRY = Registry("trainer")
 MODEL_REGISTRY = Registry("model_adapter")
 LOSS_REGISTRY = Registry("loss")
 SCORER_REGISTRY = Registry("scorer")
-
