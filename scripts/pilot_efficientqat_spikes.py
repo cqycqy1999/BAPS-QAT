@@ -30,7 +30,7 @@ import torch.nn as nn
 import baps_qat.quantization  # noqa: F401
 import baps_qat.training  # noqa: F401
 from baps_qat.core.registry import TRAINER_REGISTRY
-from baps_qat.evaluation.loss_spike import detect_loss_spikes
+from baps_qat.evaluation.loss_spike import classify_loss_points
 from baps_qat.quantization.qmodel_builder import build_quantized_model
 from baps_qat.utils.io import save_json
 from baps_qat.utils.seed import seed_everything
@@ -88,6 +88,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--outlier-every", type=int, default=3)
     parser.add_argument("--outlier-scale", type=float, default=8.0)
     parser.add_argument("--k-sigma", type=float, default=0.75)
+    parser.add_argument("--local-prominence-sigma", type=float, default=0.5)
+    parser.add_argument("--high-loss-quantile", type=float, default=0.90)
     parser.add_argument("--plot", action="store_true", help="Write a PNG plot if matplotlib is installed.")
     return parser.parse_args()
 
@@ -143,7 +145,13 @@ def main() -> None:
     metrics = trainer.run()
     wall_time_sec = time.perf_counter() - start
 
-    analysis = analyze_block_curves(metrics, batches, args.k_sigma)
+    analysis = analyze_block_curves(
+        metrics,
+        batches,
+        k_sigma=args.k_sigma,
+        local_prominence_sigma=args.local_prominence_sigma,
+        high_loss_quantile=args.high_loss_quantile,
+    )
     payload = {
         "experiment": "efficientqat_block_ap_spikes",
         "note": "Uses repository BlockAPTrainer, an EfficientQAT-style block reconstruction baseline.",
@@ -220,16 +228,28 @@ def analyze_block_curves(
     metrics: dict[str, Any],
     batches: list[dict[str, Any]],
     k_sigma: float,
+    local_prominence_sigma: float,
+    high_loss_quantile: float,
 ) -> dict[str, Any]:
-    """Detect spikes and summarize their frequency for each block."""
+    """Detect jump spikes, local peaks, and high-loss points for each block."""
     block_summaries: list[dict[str, Any]] = []
     total_spikes = 0
+    total_local_peaks = 0
+    total_high_loss = 0
     total_steps = 0
 
     for window in metrics["windows"]:
         block_idx = int(window["block_indices"][0])
         curve = [float(value) for value in window["loss_curve"]]
-        spike_indices = detect_loss_spikes(curve, k_sigma=k_sigma)
+        labels = classify_loss_points(
+            curve,
+            jump_k_sigma=k_sigma,
+            local_prominence_sigma=local_prominence_sigma,
+            high_loss_quantile=high_loss_quantile,
+        )
+        spike_indices = labels["jump_spikes"]
+        local_peak_indices = labels["local_peaks"]
+        high_loss_indices = labels["high_loss_points"]
         spike_set = set(spike_indices)
         outlier_steps = [
             step for step in range(len(curve)) if bool(batches[step % len(batches)]["is_outlier"])
@@ -249,13 +269,27 @@ def analyze_block_curves(
             }
             for step in spike_indices
         ]
+        local_peak_records = [
+            build_step_record(step, curve, batches)
+            for step in local_peak_indices
+        ]
+        high_loss_records = [
+            build_step_record(step, curve, batches)
+            for step in high_loss_indices
+        ]
         outlier_spike_hits = len(set(outlier_steps) & spike_set)
         outlier_spike_recall = outlier_spike_hits / max(1, len(outlier_steps))
         summary = {
             "block_idx": block_idx,
             "num_steps": len(curve),
             "num_spikes": len(spike_indices),
+            "num_jump_spikes": len(spike_indices),
+            "num_local_peaks": len(local_peak_indices),
+            "num_high_loss_points": len(high_loss_indices),
             "spike_rate": len(spike_indices) / max(1, len(curve)),
+            "jump_spike_rate": len(spike_indices) / max(1, len(curve)),
+            "local_peak_rate": len(local_peak_indices) / max(1, len(curve)),
+            "high_loss_rate": len(high_loss_indices) / max(1, len(curve)),
             "outlier_spike_recall": outlier_spike_recall,
             "initial_loss": float(curve[0]) if curve else 0.0,
             "final_loss": float(curve[-1]) if curve else 0.0,
@@ -263,18 +297,44 @@ def analyze_block_curves(
             "p95_loss": float(np.percentile(curve, 95)) if curve else 0.0,
             "max_jump": max_jump,
             "spikes": spike_records,
+            "jump_spikes": spike_records,
+            "local_peaks": local_peak_records,
+            "high_loss_points": high_loss_records,
         }
         block_summaries.append(summary)
         total_spikes += len(spike_indices)
+        total_local_peaks += len(local_peak_indices)
+        total_high_loss += len(high_loss_indices)
         total_steps += len(curve)
 
     return {
         "k_sigma": k_sigma,
+        "local_prominence_sigma": local_prominence_sigma,
+        "high_loss_quantile": high_loss_quantile,
         "num_blocks": len(block_summaries),
         "total_spikes": total_spikes,
+        "total_jump_spikes": total_spikes,
+        "total_local_peaks": total_local_peaks,
+        "total_high_loss_points": total_high_loss,
         "total_steps": total_steps,
         "overall_spike_rate": total_spikes / max(1, total_steps),
+        "overall_jump_spike_rate": total_spikes / max(1, total_steps),
+        "overall_local_peak_rate": total_local_peaks / max(1, total_steps),
+        "overall_high_loss_rate": total_high_loss / max(1, total_steps),
         "blocks": block_summaries,
+    }
+
+
+def build_step_record(step: int, curve: list[float], batches: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a per-step marker record."""
+    return {
+        "step": int(step),
+        "epoch": int(step // len(batches)),
+        "batch_idx": int(step % len(batches)),
+        "data_id": batches[step % len(batches)]["data_id"],
+        "is_outlier": bool(batches[step % len(batches)]["is_outlier"]),
+        "loss": float(curve[step]),
+        "jump_from_previous": float(curve[step] - curve[step - 1]) if step > 0 else 0.0,
     }
 
 
@@ -286,7 +346,15 @@ def write_loss_curves_csv(
 ) -> None:
     """Write per-step loss curves with spike labels."""
     spike_by_block = {
-        int(block["block_idx"]): {int(spike["step"]) for spike in block["spikes"]}
+        int(block["block_idx"]): {int(spike["step"]) for spike in block["jump_spikes"]}
+        for block in analysis["blocks"]
+    }
+    local_peak_by_block = {
+        int(block["block_idx"]): {int(peak["step"]) for peak in block["local_peaks"]}
+        for block in analysis["blocks"]
+    }
+    high_loss_by_block = {
+        int(block["block_idx"]): {int(point["step"]) for point in block["high_loss_points"]}
         for block in analysis["blocks"]
     }
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -300,6 +368,9 @@ def write_loss_curves_csv(
                 "data_id",
                 "is_outlier",
                 "is_spike",
+                "is_jump_spike",
+                "is_local_peak",
+                "is_high_loss",
                 "loss",
             ],
         )
@@ -317,6 +388,9 @@ def write_loss_curves_csv(
                         "data_id": batch["data_id"],
                         "is_outlier": batch["is_outlier"],
                         "is_spike": step in spike_by_block[block_idx],
+                        "is_jump_spike": step in spike_by_block[block_idx],
+                        "is_local_peak": step in local_peak_by_block[block_idx],
+                        "is_high_loss": step in high_loss_by_block[block_idx],
                         "loss": float(loss),
                     }
                 )
@@ -339,12 +413,23 @@ def maybe_plot_curves(metrics: dict[str, Any], analysis: dict[str, Any], path: P
         block_idx = int(window["block_indices"][0])
         curve = [float(value) for value in window["loss_curve"]]
         axis.plot(curve, linewidth=1.2)
-        spikes = block_analysis[block_idx]["spikes"]
-        if spikes:
-            xs = [spike["step"] for spike in spikes]
-            ys = [curve[step] for step in xs]
-            axis.scatter(xs, ys, s=16)
+        high_loss = block_analysis[block_idx]["high_loss_points"]
+        if high_loss:
+            xs = [point["step"] for point in high_loss]
+            axis.scatter(xs, [curve[step] for step in xs], s=22, color="#7030A0", marker="s")
+        local_peaks = block_analysis[block_idx]["local_peaks"]
+        if local_peaks:
+            xs = [peak["step"] for peak in local_peaks]
+            axis.scatter(xs, [curve[step] for step in xs], s=26, color="#F4A000", marker="^")
+        jump_spikes = block_analysis[block_idx]["jump_spikes"]
+        if jump_spikes:
+            xs = [spike["step"] for spike in jump_spikes]
+            axis.scatter(xs, [curve[step] for step in xs], s=22, color="#C00000", marker="o")
         axis.set_ylabel(f"block {block_idx}")
+    axes[0].scatter([], [], s=22, color="#C00000", marker="o", label="jump spike")
+    axes[0].scatter([], [], s=26, color="#F4A000", marker="^", label="local peak")
+    axes[0].scatter([], [], s=22, color="#7030A0", marker="s", label="high loss")
+    axes[0].legend(loc="upper right", ncol=3, fontsize=8, frameon=False)
     axes[-1].set_xlabel("training step")
     fig.suptitle("EfficientQAT-style Block-AP reconstruction loss spikes")
     fig.tight_layout()
