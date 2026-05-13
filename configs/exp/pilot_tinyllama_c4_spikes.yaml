@@ -1,0 +1,23 @@
+# Real-data pilot for EfficientQAT-style Block-AP reconstruction spikes.
+#
+# Smoke run:
+#   python scripts/pilot_tinyllama_c4_spikes.py --num-batches 8 --max-blocks 4
+#
+# Full pilot over all TinyLlama blocks:
+#   python scripts/pilot_tinyllama_c4_spikes.py --num-batches 24 --max-blocks 0 --plot
+
+exp_name: pilot_tinyllama_c4_spikes
+model_name: TinyLlama/TinyLlama-1.1B-Chat-v1.0
+dataset_name: allenai/c4
+dataset_config: en
+dataset_split: validation
+seq_len: 128
+batch_size: 1
+num_batches: 24
+max_blocks: 0
+epochs_per_block: 1
+bits: 4
+k_sigma: 1.0
+dtype: bfloat16
+cache_device: cpu
+

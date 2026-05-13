@@ -49,6 +49,7 @@ class QuantizedLinear(nn.Module):
             weight_quantizer=weight_quantizer,
             activation_quantizer=activation_quantizer,
         )
+        wrapped = wrapped.to(device=linear.weight.device, dtype=linear.weight.dtype)
         wrapped.weight.data.copy_(linear.weight.data)
         if linear.bias is not None and wrapped.bias is not None:
             wrapped.bias.data.copy_(linear.bias.data)
