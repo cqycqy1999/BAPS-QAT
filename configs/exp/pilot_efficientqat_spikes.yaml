@@ -1,0 +1,20 @@
+# Pilot experiment for EfficientQAT-style Block-AP reconstruction loss spikes.
+#
+# Run:
+#   python scripts/pilot_efficientqat_spikes.py --plot
+#
+# This config documents the default pilot parameters. The script currently uses
+# argparse flags, so override values on the command line.
+
+exp_name: pilot_efficientqat_spikes
+trainer: block_ap
+num_blocks: 6
+hidden_size: 96
+seq_len: 32
+batch_size: 2
+num_batches: 24
+epochs_per_block: 3
+bits: 4
+outlier_every: 3
+outlier_scale: 8.0
+k_sigma: 0.75
